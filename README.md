@@ -9,6 +9,7 @@ python/studio_lookdev/   core.py (paths, presets, sidecars, framing / layout / c
 lookdev/presets/         turntable presets (.json)
 lookdev/reference/       colour chart definitions (.json, CIELAB D50) — _TEMPLATE_chart.json to add one
 lookdev/hdri/            HDRIs + optional name.json sidecar  (not in git)
+lookdev/lights/          light textures for area lights — softboxes, strips (not in git)
 lookdev/_library_cache/  previews of other HDRI folders     (generated, not in git)
 ```
 

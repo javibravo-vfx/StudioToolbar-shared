@@ -6,7 +6,9 @@ Maintenance of the shared HDRI library, DCC-agnostic.
 
 For every HDRI of a library it can generate, once:
   <cache>/<name>.thumb.jpg  512x256 preview, auto-exposed, sRGB
-  <cache>/<name>.bg.exr     blurred low-res copy, used as camera background
+  <cache>/<name>.bg.exr     blurred low-res copy, used as camera background (HDRIs only)
+Light textures (kind="lights": softboxes, strips… for area lights) get the thumbnail only,
+with their own proportions inside the 512x256 frame and exposed on their bright part.
   <name>.tx                 Arnold mipmapped texture next to the source (only if maketx is found)
 <cache> is shared/lookdev/hdri/_cache for the studio library and
 shared/lookdev/_library_cache/<id> for any other folder — both on the studio drive, so every
@@ -37,6 +39,8 @@ from . import core
 THUMB_W, THUMB_H = 512, 256
 BG_W, BG_H = 512, 256
 BG_BLOCK = 16                 # blur strength: average over BG_BLOCK x BG_BLOCK pixels
+KIND_HDRI, KIND_LIGHTS = "hdri", "lights"
+LETTERBOX = 0.02              # linear grey around a light texture in its thumbnail
 
 
 # ---------------------------------------------------------------------------
@@ -65,7 +69,7 @@ class Job:
 
 
 def pending_jobs(folder: str = core.HDRI_DIR, want_tx: bool = False,
-                 force: bool = False) -> List[Job]:
+                 force: bool = False, kind: str = KIND_HDRI) -> List[Job]:
     """HDRIs with something to (re)generate. Hand-made thumbnails are never overwritten."""
     jobs = []
     for h in core.list_hdris(folder):
@@ -73,7 +77,7 @@ def pending_jobs(folder: str = core.HDRI_DIR, want_tx: bool = False,
         handmade = h.thumb is not None and core._norm_path(h.thumb) != core._norm_path(cached_thumb)
         j = Job(h,
                 thumb=not handmade and (force or _stale(cached_thumb, h.path)),
-                bg=force or _stale(core.bg_cache_path(h.path, h.root), h.path),
+                bg=kind == KIND_HDRI and (force or _stale(core.bg_cache_path(h.path, h.root), h.path)),
                 tx=want_tx and (force or _stale(core.tx_path(h.path), h.path)))
         if j.any:
             jobs.append(j)
@@ -124,6 +128,37 @@ def tonemap_srgb8(rgb: Sequence[float], exposure: Optional[float] = None,
         for j, v in enumerate((r, g, b)):
             out[i + j] = max(0, min(255, int(round(_srgb_oetf(min(1.0, v)) * 255.0))))
     return bytes(out)
+
+
+def peak_exposure(rgb: Sequence[float], percentile: float = 0.995) -> float:
+    """
+    Exposure for a light texture: its bright part (not the average, which is mostly the
+    black around a softbox) lands near white.
+    """
+    lums = sorted(_lum(rgb[i], rgb[i + 1], rgb[i + 2]) for i in range(0, len(rgb), 3))
+    if not lums:
+        return 1.0
+    top = lums[min(len(lums) - 1, int(len(lums) * percentile))]
+    return 1.0 if top <= 1e-6 else 2.5 / top      # 2.5 → ~0.9 sRGB after the tonemap
+
+
+def fit_size(sw: int, sh: int, w: int = THUMB_W, h: int = THUMB_H):
+    """Size of a sw x sh image fitted inside w x h, keeping its proportions."""
+    sw, sh = max(1, int(sw)), max(1, int(sh))
+    k = min(float(w) / sw, float(h) / sh)
+    return max(1, int(round(sw * k))), max(1, int(round(sh * k)))
+
+
+def letterbox(px: Sequence[float], fw: int, fh: int, w: int = THUMB_W, h: int = THUMB_H,
+              fill: float = LETTERBOX) -> List[float]:
+    """Puts a fw x fh image in the middle of a w x h frame of `fill` grey (linear floats)."""
+    out = [fill] * (w * h * 3)
+    x0, y0 = (w - fw) // 2, (h - fh) // 2
+    for y in range(fh):
+        src = (y * fw) * 3
+        dst = ((y0 + y) * w + x0) * 3
+        out[dst:dst + fw * 3] = px[src:src + fw * 3]
+    return out
 
 
 def blur_latlong(rgb: Sequence[float], w: int, h: int, block: int = BG_BLOCK) -> List[float]:
@@ -202,18 +237,31 @@ def refresh(read_linear: Callable[[str, int, int], List[float]],
             write_jpg: Callable[[str, bytes, int, int], None],
             write_exr: Callable[[str, List[float], int, int], None],
             folder: str = core.HDRI_DIR, maketx: Optional[str] = None, force: bool = False,
-            progress: Optional[Callable[[int, int, str], bool]] = None) -> Report:
+            progress: Optional[Callable[[int, int, str], bool]] = None,
+            kind: str = KIND_HDRI,
+            read_size: Optional[Callable[[str], Sequence[int]]] = None) -> Report:
     """
     Generates what is missing. `progress(i, total, label)` may return False to cancel.
+    kind="lights": thumbnails only, letterboxed with the texture's proportions — those come
+    from `read_size(path) -> (w, h)`; without it the texture is taken as square.
     """
-    jobs = pending_jobs(folder, want_tx=bool(maketx), force=force)
+    jobs = pending_jobs(folder, want_tx=bool(maketx), force=force, kind=kind)
     rep = Report()
     for i, job in enumerate(jobs):
         h = job.hdri
         if progress and progress(i, len(jobs), h.label) is False:
             break
         try:
-            if job.thumb or job.bg:
+            if kind == KIND_LIGHTS and job.thumb:
+                thumb = core.thumb_cache_path(h.path, h.root)
+                os.makedirs(os.path.dirname(thumb), exist_ok=True)
+                sw, sh = read_size(h.path) if read_size else (1, 1)
+                fw, fh = fit_size(sw, sh)
+                px = read_linear(h.path, fw, fh)
+                exp = peak_exposure(px)
+                frame = letterbox([v * exp for v in px], fw, fh, fill=LETTERBOX)
+                write_jpg(thumb, tonemap_srgb8(frame, 1.0), THUMB_W, THUMB_H)
+            elif job.thumb or job.bg:
                 thumb, bg = core.thumb_cache_path(h.path, h.root), core.bg_cache_path(h.path, h.root)
                 os.makedirs(os.path.dirname(thumb), exist_ok=True)
                 px = read_linear(h.path, THUMB_W, THUMB_H)

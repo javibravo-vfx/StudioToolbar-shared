@@ -36,6 +36,7 @@ Vec3 = Tuple[float, float, float]
 ROOT = os.environ.get("STUDIO_TOOLBAR_ROOT", r"T:\.studio-toolbar")
 LOOKDEV_DIR = os.environ.get("STUDIO_LOOKDEV_DIR", os.path.join(ROOT, "shared", "lookdev"))
 HDRI_DIR = os.path.join(LOOKDEV_DIR, "hdri")
+LIGHTS_DIR = os.path.join(LOOKDEV_DIR, "lights")   # light textures for area lights (softboxes, strips…)
 PRESET_DIR = os.path.join(LOOKDEV_DIR, "presets")
 REFERENCE_DIR = os.path.join(LOOKDEV_DIR, "reference")
 
@@ -172,7 +173,8 @@ def _norm_path(p: str) -> str:
 
 
 def is_default_library(root: str) -> bool:
-    return _norm_path(root) == _norm_path(HDRI_DIR)
+    """The shared studio libraries: lookdev/hdri and lookdev/lights."""
+    return _norm_path(root) in (_norm_path(HDRI_DIR), _norm_path(LIGHTS_DIR))
 
 
 def library_cache_dir(root: str = HDRI_DIR) -> str:
@@ -198,8 +200,9 @@ def cache_dir(folder: str = HDRI_DIR) -> str:          # kept for compatibility
 def _root_for(hdri_path: str, root: Optional[str]) -> str:
     if root:
         return root
-    if _norm_path(hdri_path).startswith(_norm_path(HDRI_DIR) + os.sep):
-        return HDRI_DIR
+    for lib in (HDRI_DIR, LIGHTS_DIR):
+        if _norm_path(hdri_path).startswith(_norm_path(lib) + os.sep):
+            return lib
     return os.path.dirname(hdri_path)
 
 

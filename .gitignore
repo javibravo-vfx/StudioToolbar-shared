@@ -6,6 +6,7 @@ __pycache__/
 lookdev/hdri/**
 !lookdev/hdri/_EXAMPLE_sidecar.json
 lookdev/_library_cache/
+lookdev/lights/**
 _cache/
 *.exr
 *.hdr
