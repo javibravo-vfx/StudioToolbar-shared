@@ -11,3 +11,6 @@ _cache/
 *.exr
 *.hdr
 *.tx
+
+# Studio Library MAX poses stay on the studio drive (T:\.studio-toolbar\shared\studiolibrarymax), not in git
+studiolibrarymax/
