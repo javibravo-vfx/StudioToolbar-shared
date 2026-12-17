@@ -271,3 +271,62 @@ def summary(rows: List[Dict]) -> Dict[str, int]:
     for r in rows:
         out[r["status"]] += 1
     return out
+
+
+# ── shot setup: what a shot changes, saved with the shot ─────────────────────
+# <shot>/3D/8_lighting/1_projects/lightrig/<rig>_shot.json
+#   {"schema": "studio_lightrig_shot/1", "rig": name, "based_on": version, "shot": ..., "saved": ...,
+#    "overrides": {light id: {"name": ..., "values": {key: value}}},   # this shot's own values
+#    "shot_lights": [light, ...]}                                       # lights only this shot has
+# If the .max is lost or rebuilt, sync + this file put the shot back as it was.
+SHOT_SCHEMA = "studio_lightrig_shot/1"
+SHOT_SUBDIR = "lightrig"
+
+
+def shot_file(projects_dir: str, rig_name: str) -> str:
+    return os.path.join(projects_dir, SHOT_SUBDIR, "%s_shot.json" % safe_name(rig_name))
+
+
+def make_shot_setup(rig: Dict, scene_lights: List[Dict], shot: str = "") -> Dict:
+    """From the shot's lights: the values of every override + the lights that belong to no rig."""
+    in_rig = {l["id"] for l in rig.get("lights", [])}
+    ovr, own = {}, []
+    for sl in scene_lights:
+        if sl.get("id") in in_rig:
+            keys = sl.get("overrides") or []
+            if keys:
+                vals = light_values(sl)
+                ovr[sl["id"]] = {"name": sl.get("name", ""),
+                                 "values": {k: vals[k] for k in keys if k in vals}}
+        elif sl.get("id") and not sl.get("rig") and not sl.get("duplicate"):
+            own.append(strip_light(sl))
+    return {"schema": SHOT_SCHEMA, "rig": rig.get("name", ""), "based_on": rig.get("version", 0),
+            "shot": shot, "saved": _now(), "user": _user(), "overrides": ovr, "shot_lights": own}
+
+
+def save_shot_setup(path: str, data: Dict) -> str:
+    """Writes the shot setup; the previous one stays as .bak."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    if os.path.isfile(path):
+        try:
+            os.replace(path, path + ".bak")
+        except OSError:
+            pass
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=1, ensure_ascii=False)
+    os.replace(tmp, path)
+    return path
+
+
+def load_shot_setup(path: str) -> Optional[Dict]:
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if data.get("schema") != SHOT_SCHEMA:
+        return None
+    data.setdefault("overrides", {})
+    data.setdefault("shot_lights", [])
+    return data
