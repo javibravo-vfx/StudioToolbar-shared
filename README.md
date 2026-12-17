@@ -6,6 +6,7 @@ Deployed at `T:\.studio-toolbar\shared\`, next to `T:\.studio-toolbar\max\` and 
 ```
 python/studio_lookdev/   core.py (paths, presets, sidecars, framing / layout / colour math)
                          library.py (thumbnails, blurred backgrounds, .tx — image I/O given by each DCC)
+python/studio_lighting/  rig.py (Light Rig: rig files, versions, master shot, diff / sync plan between shots)
 lookdev/presets/         turntable presets (.json)
 lookdev/reference/       colour chart definitions (.json, CIELAB D50) — _TEMPLATE_chart.json to add one
 lookdev/hdri/            HDRIs + optional name.json sidecar  (not in git)
