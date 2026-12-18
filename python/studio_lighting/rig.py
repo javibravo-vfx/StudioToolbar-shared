@@ -39,8 +39,8 @@ DEFAULT_MASTER_PATTERN = "*_0000*"
 LIGHTING_TASK_HINT = "light"            # first task whose name has this: 8_lighting
 
 # keys of a light that are not params (compared / overridden like params)
-TRANSFORM, TARGET, PARENT = "transform", "target", "parent"
-NODE_KEYS = (TRANSFORM, TARGET, PARENT)
+TRANSFORM, TARGET, PARENT, NAME, LAYER = "transform", "target", "parent", "name", "layer"
+NODE_KEYS = (TRANSFORM, TARGET, PARENT, NAME, LAYER)
 
 TOL_REL = 1e-4                          # float compare
 TOL_POS = 1e-3                          # transforms / positions (system units)
@@ -55,13 +55,76 @@ def safe_name(name: str) -> str:
     return s or "lightrig"
 
 
-def find_master_shot(shots: List[str], pattern: str = DEFAULT_MASTER_PATTERN) -> Optional[str]:
-    """The sequence's master shot among its shot folders (case-insensitive wildcard)."""
+MASTER_MARK = "MASTER.json"      # in <shot>/3D/8_lighting/3_publish/lightrig/ — this shot is the sequence's master
+
+
+def find_master_shot(shots: List[str], pattern: str = DEFAULT_MASTER_PATTERN,
+                     root_of=None) -> Optional[str]:
+    """The sequence's master shot among its shot folders.
+    root_of(shot) → that shot's rig folder (rig_root of its lighting publish): a shot whose rig folder has
+    MASTER.json is the master (the latest one set, if several). Otherwise the first shot matching pattern
+    (case-insensitive wildcard, default *_0000*)."""
+    if root_of is not None:
+        marked = []
+        for s in shots:
+            try:
+                m = read_master_mark(root_of(s))
+            except Exception:  # noqa: BLE001
+                m = None
+            if m is not None:
+                marked.append((str(m.get("date", "")), s))
+        if marked:
+            return sorted(marked)[-1][1]
+    return find_pattern_shot(shots, pattern)
+
+
+def find_pattern_shot(shots: List[str], pattern: str = DEFAULT_MASTER_PATTERN) -> Optional[str]:
+    """The first shot matching the master pattern (case-insensitive wildcard)."""
     pats = [p.strip().lower() for p in str(pattern or DEFAULT_MASTER_PATTERN).split(",") if p.strip()]
     for s in sorted(shots):
         if any(fnmatch.fnmatchcase(s.lower(), p) for p in pats):
             return s
     return None
+
+
+def read_master_mark(root: Optional[str]) -> Optional[Dict]:
+    if not root:
+        return None
+    p = os.path.join(root, MASTER_MARK)
+    if not os.path.isfile(p):
+        return None
+    try:
+        with open(p, encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def set_master(new_root: str, shot: str, old_root: Optional[str] = None, old_shot: str = "") -> List[str]:
+    """Makes a shot the sequence's master: writes MASTER.json in its rig folder, copies the rigs the old
+    master has (every version this one lacks — nothing is overwritten, the old files stay where they were)
+    and removes the old master's mark. Returns the rig versions copied."""
+    import shutil
+    os.makedirs(new_root, exist_ok=True)
+    copied = []
+    if old_root and os.path.isdir(old_root) and os.path.normcase(old_root) != os.path.normcase(new_root):
+        for name in list_rigs(old_root):
+            for ver, src in list_versions(old_root, name):
+                dst = version_path(new_root, name, ver)
+                if not os.path.exists(dst):
+                    os.makedirs(os.path.dirname(dst), exist_ok=True)
+                    shutil.copy2(src, dst)
+                    copied.append(os.path.basename(dst))
+    mark = {"shot": shot, "date": _now(), "user": _user(), "previous": old_shot}
+    with open(os.path.join(new_root, MASTER_MARK), "w", encoding="utf-8") as f:
+        json.dump(mark, f, indent=1)
+    if old_root and os.path.normcase(old_root) != os.path.normcase(new_root):
+        try:
+            os.remove(os.path.join(old_root, MASTER_MARK))
+        except OSError:
+            pass
+    return copied
 
 
 def lighting_task(tasks: List[str]) -> str:
@@ -120,7 +183,7 @@ def new_rig(name: str, lights: List[Dict], source: Optional[Dict] = None,
 
 
 def strip_light(light: Dict) -> Dict:
-    keep = ("id", "name", "class", TRANSFORM, TARGET, PARENT, "params")
+    keep = ("id", "name", "class", TRANSFORM, TARGET, PARENT, LAYER, "params")
     return {k: light.get(k) for k in keep if k in light}
 
 
@@ -191,7 +254,10 @@ def _abs_tol(a, b, tol):
 
 def light_values(light: Dict) -> Dict:
     """Every comparable key of a light: transform / target / parent + its params."""
-    out = {TRANSFORM: light.get(TRANSFORM), TARGET: light.get(TARGET), PARENT: light.get(PARENT)}
+    out = {TRANSFORM: light.get(TRANSFORM), TARGET: light.get(TARGET), PARENT: light.get(PARENT),
+           NAME: light.get(NAME)}
+    if light.get(LAYER):                     # rigs from before 0.3 have no layer: not compared, not synced
+        out[LAYER] = light.get(LAYER)
     for k, v in (light.get("params") or {}).items():
         out[k] = v
     return out
@@ -206,6 +272,8 @@ def changed_keys(rig_light: Dict, scene_light: Dict) -> List[str]:
             ok = _abs_tol(va, b.get(k), TOL_POS)
         elif k == PARENT:
             ok = (va or None) == (b.get(k) or None)
+        elif k in (NAME, LAYER):
+            ok = not va or str(va) == str(b.get(k) or "")
         elif k not in b:
             continue                                    # property missing in this V-Ray build
         else:
@@ -330,3 +398,87 @@ def load_shot_setup(path: str) -> Optional[Dict]:
     data.setdefault("overrides", {})
     data.setdefault("shot_lights", [])
     return data
+
+
+# ── clean-up: one name and one layer per light, the same in every shot ─────────
+# LGT_<role>_<what>  e.g. LGT_key_window, LGT_fill, LGT_rim_01, LGT_env_hdri, LGT_practical_lamp
+# Rig lights go on the layer LGT_<rig>, lights only a shot has on LGT_<rig>_shot.
+ROLES = ("key", "fill", "rim", "kick", "bounce", "spec", "env", "sun", "sky", "practical", "light")
+_ROLE_WORDS = [("key", ("key",)), ("fill", ("fill",)), ("rim", ("rim", "back")), ("kick", ("kick",)),
+               ("bounce", ("bounce", "gi")), ("spec", ("spec", "specular", "reflection", "refl")),
+               ("env", ("dome", "hdri", "hdr", "env", "environment", "ibl")), ("sun", ("sun",)), ("sky", ("sky",)),
+               ("practical", ("practical", "prac", "lamp", "bulb", "candle", "neon", "screen", "tv"))]
+_NOISE = {"lgt", "light", "lights", "lite", "vraylight", "vray", "vrlight", "vr", "target", "targeted", "copy",
+          "omni", "spot", "free", "direct", "photometric", "plane", "area", "rect", "sphere", "disc", "mesh",
+          "ies", "new", "corona", "arnold", "skylight"}
+LAYER_PREFIX = "LGT_"
+_ROLE_ONLY = {"back", "gi", "specular", "refl", "reflection", "environment", "env", "ibl", "prac"}
+
+
+def _words(name: str) -> List[str]:
+    s = re.sub(r"([a-z])([A-Z])", r"\1_\2", str(name or ""))
+    return [w for w in re.split(r"[^A-Za-z0-9]+", s.lower()) if w]
+
+
+def guess_role(light: Dict) -> str:
+    """The light's role, from its name first, then from its kind (dome → env, sun → sun, IES → practical)."""
+    words = _words(light.get("name"))
+    for role, keys in _ROLE_WORDS:
+        if any(w in keys for w in words):
+            return role
+    cls = str(light.get("class") or "").lower()
+    p = light.get("params") or {}
+    if "sun" in cls:
+        return "sun"
+    if "sky" in cls:
+        return "sky"
+    if "ies" in cls or "photometric" in cls or "target_light" in cls or "free_light" in cls:
+        return "practical"
+    if "ambient" in cls:
+        return "fill"
+    if cls == "vraylight" and p.get("type") == 1:
+        return "env"
+    return "light"
+
+
+def describe(light: Dict, role: str) -> str:
+    """What's left of the name once the prefix, the role, numbers and light-type words are taken out."""
+    role_keys = set(ROLES) | _ROLE_ONLY   # the role says them; descriptive words (dome, lamp, candle…) stay
+    words = []
+    for w in _words(light.get("name")):
+        w = re.sub(r"\d+$", "", w)                     # light001 → light, key02 → key
+        if len(w) > 1 and w not in _NOISE and w not in role_keys and w not in words:
+            words.append(w)
+    return "_".join(words[:3])
+
+
+def plan_cleanup(lights: List[Dict], rig_name: str, roles: Optional[Dict[int, str]] = None,
+                 in_rig: Optional[set] = None) -> List[Dict]:
+    """
+    A new name and layer for each light (index in lights → row). roles: index → role chosen by hand.
+    in_rig: ids of the rig's lights (others go on the shot layer). Names that would repeat get _01, _02…
+    in the lights' order. Returns rows {index, old_name, old_layer, role, desc, new_name, new_layer}.
+    """
+    roles = roles or {}
+    rig = safe_name(rig_name) if rig_name else "rig"
+    rows = []
+    for i, l in enumerate(lights):
+        role = roles.get(i) or guess_role(l)
+        desc = describe(l, role)
+        base = LAYER_PREFIX + role + ("_" + desc if desc else "")
+        shot_only = in_rig is not None and l.get("id") not in in_rig
+        rows.append({"index": i, "old_name": l.get("name", ""), "old_layer": l.get("layer", ""), "role": role,
+                     "desc": desc, "base": base,
+                     "new_layer": LAYER_PREFIX + rig + ("_shot" if shot_only else "")})
+    count = {}
+    for r in rows:
+        count[r["base"].lower()] = count.get(r["base"].lower(), 0) + 1
+    seen = {}
+    for r in rows:
+        k = r["base"].lower()
+        if count[k] > 1:
+            seen[k] = seen.get(k, 0) + 1
+            r["new_name"] = "%s_%02d" % (r["base"], seen[k])
+        else:
+            r["new_name"] = r["base"]
+    return rows
