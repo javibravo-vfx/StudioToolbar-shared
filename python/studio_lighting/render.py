@@ -293,7 +293,7 @@ def expected(project: Optional[Dict], rig_render: Optional[Dict], quality: str =
              passes_off: bool = True) -> Dict:
     """The keys a shot should have: project standard + the rig's look (the rig wins on a pass of the same name),
     with the Preview profile on top in Preview. res_owner (an Overscan Modifier camera): no resolution key.
-    passes_off: Preview turns the profile's passes off (False: this shot keeps them on in Preview)."""
+    passes_off: Preview turns every pass off (False: this shot keeps them on in Preview, so comp can try them)."""
     project = project or {}
     out = {}
     if final_res(project) and not res_owner:
@@ -308,9 +308,9 @@ def expected(project: Optional[Dict], rig_render: Optional[Dict], quality: str =
             out[RES] = preview_res(project)
         for k, v in (pv.get("renderer") or {}).items():
             out[RP + k] = v
-        for n in (pv.get("passes_off") or []) if passes_off else []:
-            if PP + n in out:
-                out[PP + n] = dict(out[PP + n], enabled=False)
+        if passes_off:                                 # this shot's Preview goes without passes
+            for k in [k for k in out if k.startswith(PP)]:
+                out[k] = dict(out[k], enabled=False)
     return out
 
 
