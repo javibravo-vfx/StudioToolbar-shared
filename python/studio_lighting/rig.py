@@ -546,6 +546,66 @@ def delete_traces(paths: List[str]) -> List[str]:
 
 
 # ── what a new version changes ───────────────────────────────────────────────
+def rig_with_lights(rig: Dict, lights: List[Dict]) -> Dict:
+    """A copy of the rig with these lights added (or replaced, same id) — a light a shot publishes on its own."""
+    import copy as _copy
+    out = _copy.deepcopy(rig)
+    ids = {l["id"] for l in lights}
+    out["lights"] = [l for l in out.get("lights", []) if l["id"] not in ids] + [strip_light(l) for l in lights]
+    out["source"] = dict(out.get("source") or {}, user=_user(), date=_now())
+    return out
+
+
+# ── inbox: lights a shot sends to other shots (Copy to…) ─────────────────────
+# <shot>/3D/8_lighting/1_projects/lightrig/inbox/<light id>.json — the target shot imports or dismisses them
+INBOX_SCHEMA = "studio_lightrig_inbox/1"
+
+
+def inbox_dir(projects_dir: str) -> str:
+    return os.path.join(projects_dir, SHOT_SUBDIR, "inbox")
+
+
+def send_light(projects_dir: str, light: Dict, from_shot: str, rig_name: str = "", values_only: bool = False) -> str:
+    """Drops a copy of a light in a shot's inbox. values_only: a rig light — the target gets its values as overrides."""
+    d = inbox_dir(projects_dir)
+    os.makedirs(d, exist_ok=True)
+    data = {"schema": INBOX_SCHEMA, "from": from_shot, "rig": rig_name, "date": _now(), "user": _user(),
+            "values_only": bool(values_only), "light": strip_light(light)}
+    path = os.path.join(d, "%s.json" % safe_name(light.get("id") or light.get("name") or "light"))
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=1, ensure_ascii=False)
+    os.replace(tmp, path)
+    return path
+
+
+def read_inbox(projects_dir: Optional[str]) -> List[Dict]:
+    """Lights waiting in a shot's inbox: [{"path", "from", "rig", "date", "user", "values_only", "light"}]."""
+    d = inbox_dir(projects_dir) if projects_dir else None
+    out = []
+    if not d or not os.path.isdir(d):
+        return out
+    for fn in sorted(os.listdir(d)):
+        if not fn.lower().endswith(".json"):
+            continue
+        p = os.path.join(d, fn)
+        try:
+            with open(p, encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if data.get("schema") == INBOX_SCHEMA and data.get("light"):
+            out.append(dict(data, path=p))
+    return out
+
+
+def drop_inbox(path: str) -> None:
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
 def rig_changes(old: Optional[Dict], new: Dict) -> List[Dict]:
     """Light by light, what goes from version old to version new:
     [{"id", "name", "status": "added" | "removed" | "changed", "keys": [...]}] (unchanged lights left out)."""

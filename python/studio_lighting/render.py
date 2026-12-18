@@ -19,7 +19,10 @@ A scene's render, as read from a DCC (and as each key is compared / synced):
                  "props": {"lights": {"light_ids": ["a1b2c3d4e5f6"]}, ...}}]}
 
 Keys: "res" → [w, h, aspect] · "r:<prop>" → a renderer setting · "pass:<name>" → {"class", "enabled", "props"}.
-Resolution: Final = plate × final_pct. A shot can keep its own (undistort, overscan by hand) as a render
+Resolution: sizes are given against the plate, keeping its aspect — {"by": "pct" | "width" | "height", "value": n}
+(50% · 2500 wide · 1080 high). Final = the plate at project["final"]; Preview = the plate at preview["size"] (not a
+% of the Final). A shot of another size (undistort, overscan) gets Preview at the same ratio Preview / Final.
+Resolution: Final = plate × final. A shot can keep its own (undistort, overscan by hand) as a render
 override; a camera with an active Overscan Modifier owns it (res_owner) — then Light Rig never writes it.
 Preview / Final: Final is project + rig; Preview is Final with the Preview profile on top (resolution %, settings,
 passes turned off) — kept as differences, so it follows the Final when that changes.
@@ -68,11 +71,67 @@ def load_project(project_dir: Optional[str]) -> Dict:
             if not d.get("plate") and d.get("resolution"):        # 0.5 draft: resolution was the render size
                 d["plate"], d["final_pct"] = list(d["resolution"]), 100
             d.pop("resolution", None)
-            d.setdefault("plate", None); d.setdefault("final_pct", 100)
+            d.setdefault("plate", None)
+            if not d.get("final"):                                # 0.5: final_pct
+                d["final"] = {"by": "pct", "value": d.get("final_pct") or 100}
+            fpct = d.pop("final_pct", None) or 100
+            pv = d["preview"]
+            if pv.get("res_pct") and not pv.get("size"):          # 0.5: a % of the Final → a % of the plate
+                pv["size"] = {"by": "pct", "value": round(pv["res_pct"] * fpct / 100.0, 2)}
+            pv.pop("res_pct", None)
+            d.setdefault("size_presets", [])
             return d
     except (OSError, ValueError, TypeError):
         pass
-    return {"schema": PROJECT_SCHEMA, "plate": None, "final_pct": 100, "passes": [], "preview": {}}
+    return {"schema": PROJECT_SCHEMA, "plate": None, "final": {"by": "pct", "value": 100}, "passes": [],
+            "preview": {}, "size_presets": []}
+
+
+BY = ("pct", "width", "height")
+
+
+def size_from(plate, spec):
+    """The plate at a size spec, keeping its aspect: {"by": "pct", "value": 50} · {"by": "width", "value": 2500} ·
+    {"by": "height", "value": 1080}. [w, h, pixel aspect] (even sizes)."""
+    if not plate or not spec:
+        return None
+    pw, ph, a = (list(plate) + [1.0])[:3]
+    by, v = spec.get("by", "pct"), float(spec.get("value") or 100)
+    if by == "width":
+        return [_even(v), _even(v * ph / float(pw)), a]
+    if by == "height":
+        return [_even(v * pw / float(ph)), _even(v), a]
+    return scaled(plate, v)
+
+
+def describe_size(spec) -> str:
+    if not spec:
+        return "—"
+    by, v = spec.get("by", "pct"), spec.get("value")
+    v = int(v) if float(v) == int(v) else v
+    return f"{v}%" if by == "pct" else f"{v} wide" if by == "width" else f"{v} high"
+
+
+def spec_for(plate, res, by="width"):
+    """The spec that gives res from plate (by width / height / %)."""
+    if by == "height":
+        return {"by": "height", "value": int(res[1])}
+    if by == "pct":
+        return {"by": "pct", "value": round(100.0 * res[0] / plate[0], 2)}
+    return {"by": "width", "value": int(res[0])}
+
+
+PRESETS = [{"by": "width", "value": 1920}, {"by": "width", "value": 2048}, {"by": "width", "value": 2500},
+           {"by": "pct", "value": 100}, {"by": "pct", "value": 50}, {"by": "pct", "value": 25}]
+
+
+def presets(project: Optional[Dict]) -> List[Dict]:
+    """Built-in sizes + the project's own (Save as preset)."""
+    out = list(PRESETS)
+    for p in (project or {}).get("size_presets") or []:
+        if p not in out:
+            out.append(p)
+    return out
 
 
 def scaled(res, pct):
@@ -84,9 +143,29 @@ def scaled(res, pct):
 
 
 def final_res(project: Optional[Dict]):
-    """The project's Final render size: plate × final_pct."""
+    """The project's Final render size: the plate at project["final"]."""
     project = project or {}
-    return scaled(project.get("plate"), project.get("final_pct") or 100) if project.get("plate") else None
+    return size_from(project.get("plate"), project.get("final") or {"by": "pct", "value": 100}) if project.get("plate") else None
+
+
+def preview_res(project: Optional[Dict]):
+    """The project's Preview size: the plate at preview["size"] (None: Preview keeps the size)."""
+    project = project or {}
+    pv = project.get("preview") or {}
+    return size_from(project.get("plate"), pv.get("size")) if project.get("plate") and pv.get("size") else None
+
+
+def preview_for(project: Optional[Dict], current):
+    """Preview size for a shot whose Final size is current: the project's Preview when current is the project's
+    Final, else current at the same ratio (an undistort, an Overscan Modifier)."""
+    pr, fr = preview_res(project), final_res(project)
+    if not pr or not current:
+        return None
+    if fr and list(current)[:2] == list(fr)[:2]:
+        return list(pr)
+    k = pr[0] / float(fr[0]) if fr else 1.0
+    w, h, a = (list(current) + [1.0])[:3]
+    return [_even(w * k), _even(h * k), a]
 
 
 def pct_of(res, plate) -> int:
@@ -125,14 +204,15 @@ def is_light_pass(p: Dict) -> bool:
     return "lightselect" in str(p.get("class", "")).lower() or "lights" in (p.get("props") or {})
 
 
-def project_from_scene(scene_render: Dict, old: Optional[Dict] = None, plate=None, final_pct=None) -> Dict:
+def project_from_scene(scene_render: Dict, old: Optional[Dict] = None, plate=None, final=None) -> Dict:
     """The project standard from a scene: plate + Final scale (default: the scene's resolution as the plate at
     100%) and its passes, except the ones tied to lights (Light Selects belong to each sequence's rig).
     Keeps the old Preview profile."""
     d = dict(old or {"schema": PROJECT_SCHEMA, "preview": {}})
     d.pop("resolution", None)
     d["plate"] = list(plate or scene_render.get("resolution") or []) or None
-    d["final_pct"] = int(final_pct or 100)
+    d.pop("final_pct", None)
+    d["final"] = dict(final or {"by": "pct", "value": 100})
     d["passes"] = [p for p in scene_render.get("passes", []) if not is_light_pass(p)]
     return d
 
@@ -144,6 +224,51 @@ def rig_render_from_scene(scene_render: Dict, project: Optional[Dict] = None) ->
     return {"renderer_class": scene_render.get("renderer_class", ""),
             "renderer": {k: v for k, v in (scene_render.get("renderer") or {}).items() if renderer_prop_travels(k)},
             "passes": [p for p in scene_render.get("passes", []) if p["name"].lower() not in std]}
+
+
+def look_with(rig_render: Optional[Dict], scene_flat: Dict, keys: List[str]) -> Dict:
+    """The rig's look with some keys taken from a shot (a pass it added, a setting it changed): what a shot
+    publishes to the rig on its own."""
+    import copy as _copy
+    out = _copy.deepcopy(rig_render or {"renderer_class": "", "renderer": {}, "passes": []})
+    out.setdefault("renderer", {}); out.setdefault("passes", [])
+    for k in keys:
+        if k not in scene_flat:
+            continue
+        v = scene_flat[k]
+        if k.startswith(RP):
+            out["renderer"][k[len(RP):]] = v
+        elif k.startswith(PP):
+            name = k[len(PP):]
+            p = {"name": name, "class": v.get("class"), "enabled": v.get("enabled", True), "props": v.get("props") or {}}
+            out["passes"] = [x for x in out["passes"] if x["name"] != name] + [p]
+    return out
+
+
+def project_with_passes(project: Dict, scene_flat: Dict, names: List[str]) -> Dict:
+    """The project standard with these passes of a shot added (or replaced) — Light Selects excluded."""
+    d = dict(project or {})
+    std = list(d.get("passes") or [])
+    for n in names:
+        v = scene_flat.get(PP + n)
+        if not v:
+            continue
+        p = {"name": n, "class": v.get("class"), "enabled": v.get("enabled", True), "props": v.get("props") or {}}
+        if is_light_pass(p):
+            continue
+        std = [x for x in std if x["name"] != n] + [p]
+    d["passes"] = std
+    return d
+
+
+def render_changes(old: Optional[Dict], new: Optional[Dict]) -> List[str]:
+    """Render keys that differ from one rig look to the next (what an Update brings)."""
+    a = flat(dict(old or {}, resolution=None)); b = flat(dict(new or {}, resolution=None))
+    keys = []
+    for k in sorted(set(a) | set(b)):
+        if k not in a or k not in b or differs(k, b[k], a[k]):
+            keys.append(k)
+    return keys
 
 
 # ── what a shot should have ──────────────────────────────────────────────────
@@ -164,9 +289,11 @@ def _even(x):
     return max(2, x - (x % 2))
 
 
-def expected(project: Optional[Dict], rig_render: Optional[Dict], quality: str = FINAL, res_owner=None) -> Dict:
+def expected(project: Optional[Dict], rig_render: Optional[Dict], quality: str = FINAL, res_owner=None,
+             passes_off: bool = True) -> Dict:
     """The keys a shot should have: project standard + the rig's look (the rig wins on a pass of the same name),
-    with the Preview profile on top in Preview. res_owner (an Overscan Modifier camera): no resolution key."""
+    with the Preview profile on top in Preview. res_owner (an Overscan Modifier camera): no resolution key.
+    passes_off: Preview turns the profile's passes off (False: this shot keeps them on in Preview)."""
     project = project or {}
     out = {}
     if final_res(project) and not res_owner:
@@ -177,26 +304,20 @@ def expected(project: Optional[Dict], rig_render: Optional[Dict], quality: str =
         out[PP + p["name"]] = {"class": p.get("class"), "enabled": p.get("enabled", True), "props": p.get("props") or {}}
     if quality == PREVIEW:
         pv = project.get("preview") or {}
-        if out.get(RES) and pv.get("res_pct"):
-            w, h, a = (out[RES] + [1.0])[:3]
-            out[RES] = [_even(w * pv["res_pct"] / 100.0), _even(h * pv["res_pct"] / 100.0), a]
+        if out.get(RES) and preview_res(project):
+            out[RES] = preview_res(project)
         for k, v in (pv.get("renderer") or {}).items():
             out[RP + k] = v
-        for n in pv.get("passes_off") or []:
+        for n in (pv.get("passes_off") or []) if passes_off else []:
             if PP + n in out:
                 out[PP + n] = dict(out[PP + n], enabled=False)
     return out
 
 
 def make_preview(final: Dict, scene: Dict) -> Dict:
-    """The Preview profile from a scene set up for previews: what differs from Final — resolution as a % of the
-    Final's, renderer settings, passes turned off or missing."""
+    """The Preview profile from a scene set up for previews: what differs from Final — renderer settings, passes
+    turned off or missing. The size is chosen apart (preview["size"], against the plate)."""
     pv = {"renderer": {}, "passes_off": []}
-    fr, sr = final.get(RES), scene.get(RES)
-    if fr and sr and fr[0]:
-        pct = round(100.0 * sr[0] / fr[0])
-        if pct != 100:
-            pv["res_pct"] = pct
     for k, v in scene.items():
         if k.startswith(RP) and k in final and not R.same(final[k], v):
             pv["renderer"][k[len(RP):]] = v
