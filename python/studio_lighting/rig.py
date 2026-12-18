@@ -482,3 +482,53 @@ def plan_cleanup(lights: List[Dict], rig_name: str, roles: Optional[Dict[int, st
         else:
             r["new_name"] = r["base"]
     return rows
+
+
+# ── delete a rig without leaving traces ──────────────────────────────────────
+def rig_traces(rig_name: str, shots: List[str], root_of, projects_of) -> List[str]:
+    """Every file and folder the rig left in the sequence: its versions in any shot's rig folder (the master,
+    and old masters that kept a copy) and every shot's setup file (+ .bak). root_of(shot) → rig folder,
+    projects_of(shot) → that shot's lighting projects folder."""
+    name = safe_name(rig_name)
+    out = []
+    for sh in shots:
+        try:
+            root = root_of(sh)
+            d = os.path.join(root, name) if root else None
+            if d and os.path.isdir(d):
+                out.append(d)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            proj = projects_of(sh)
+            f = shot_file(proj, name) if proj else None
+        except Exception:  # noqa: BLE001
+            f = None
+        if f:
+            for p in (f, f + ".bak", f + ".tmp"):
+                if os.path.isfile(p):
+                    out.append(p)
+    return out
+
+
+def delete_traces(paths: List[str]) -> List[str]:
+    """Deletes what rig_traces found (folders whole). Empty lightrig folders left behind go too, unless they
+    hold MASTER.json. Returns the errors."""
+    import shutil
+    errors, parents = [], set()
+    for p in paths:
+        try:
+            if os.path.isdir(p):
+                shutil.rmtree(p)
+            elif os.path.isfile(p):
+                os.remove(p)
+            parents.add(os.path.dirname(p))
+        except OSError as e:
+            errors.append("%s: %s" % (p, e))
+    for d in parents:
+        try:
+            if os.path.basename(d).lower() == RIG_SUBDIR and not os.listdir(d):
+                os.rmdir(d)
+        except OSError:
+            pass
+    return errors
