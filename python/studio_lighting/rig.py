@@ -355,7 +355,10 @@ def shot_file(projects_dir: str, rig_name: str) -> str:
     return os.path.join(projects_dir, SHOT_SUBDIR, "%s_shot.json" % safe_name(rig_name))
 
 
-def make_shot_setup(rig: Dict, scene_lights: List[Dict], shot: str = "") -> Dict:
+KEY, SHOT = "key", "shot"           # a shot's mode: key shot (its lighting is the rig) / shot (its changes are overrides)
+
+
+def make_shot_setup(rig: Dict, scene_lights: List[Dict], shot: str = "", mode: str = SHOT) -> Dict:
     """From the shot's lights: the values of every override + the lights that belong to no rig."""
     in_rig = {l["id"] for l in rig.get("lights", [])}
     ovr, own = {}, []
@@ -369,6 +372,7 @@ def make_shot_setup(rig: Dict, scene_lights: List[Dict], shot: str = "") -> Dict
         elif sl.get("id") and not sl.get("rig") and not sl.get("duplicate"):
             own.append(strip_light(sl))
     return {"schema": SHOT_SCHEMA, "rig": rig.get("name", ""), "based_on": rig.get("version", 0),
+            "mode": mode if mode in (KEY, SHOT) else SHOT,
             "shot": shot, "saved": _now(), "user": _user(), "overrides": ovr, "shot_lights": own}
 
 
@@ -532,3 +536,39 @@ def delete_traces(paths: List[str]) -> List[str]:
         except OSError:
             pass
     return errors
+
+
+# ── what a new version changes ───────────────────────────────────────────────
+def rig_changes(old: Optional[Dict], new: Dict) -> List[Dict]:
+    """Light by light, what goes from version old to version new:
+    [{"id", "name", "status": "added" | "removed" | "changed", "keys": [...]}] (unchanged lights left out)."""
+    a = {l["id"]: l for l in (old or {}).get("lights", [])}
+    b = {l["id"]: l for l in new.get("lights", [])}
+    out = []
+    for lid, nl in b.items():
+        ol = a.get(lid)
+        if ol is None:
+            out.append({"id": lid, "name": nl.get("name", ""), "status": "added", "keys": []})
+            continue
+        keys = changed_keys(ol, nl)
+        if keys:
+            out.append({"id": lid, "name": nl.get("name", ""), "status": "changed", "keys": keys})
+    for lid, ol in a.items():
+        if lid not in b:
+            out.append({"id": lid, "name": ol.get("name", ""), "status": "removed", "keys": []})
+    return out
+
+
+def sequence_shot_name(shot: str, shots: List[str]) -> str:
+    """The name the sequence shot (…_0000) would have, from a shot of the sequence: the number that changes
+    from shot to shot becomes zeros (ERSO_5027_2500_WAN → ERSO_5027_0000_WAN). With one shot only, its last
+    number. '' when the name has no number."""
+    parts = shot.split("_")
+    nums = [i for i, p in enumerate(parts) if p.isdigit()]
+    if not nums:
+        return ""
+    others = [o.split("_") for o in shots if o != shot and len(o.split("_")) == len(parts)]
+    varying = [i for i in nums if any(o[i] != parts[i] for o in others)]
+    i = varying[-1] if varying else nums[-1]
+    parts[i] = "0" * len(parts[i])
+    return "_".join(parts)
