@@ -170,8 +170,9 @@ def version_path(root: str, name: str, version: int) -> str:
 
 # ── read / write ─────────────────────────────────────────────────────────────
 def new_rig(name: str, lights: List[Dict], source: Optional[Dict] = None,
-            units: Optional[Dict] = None, note: str = "") -> Dict:
-    return {
+            units: Optional[Dict] = None, note: str = "", render: Optional[Dict] = None) -> Dict:
+    """render: the look's render settings and passes (render.rig_render_from_scene)."""
+    rig = {
         "schema": SCHEMA,
         "name": safe_name(name),
         "version": 0,                                   # set by save_rig
@@ -180,6 +181,9 @@ def new_rig(name: str, lights: List[Dict], source: Optional[Dict] = None,
         "units": units or {},
         "lights": [strip_light(l) for l in lights],
     }
+    if render:
+        rig["render"] = render
+    return rig
 
 
 def strip_light(light: Dict) -> Dict:
@@ -358,7 +362,8 @@ def shot_file(projects_dir: str, rig_name: str) -> str:
 KEY, SHOT = "key", "shot"           # a shot's mode: key shot (its lighting is the rig) / shot (its changes are overrides)
 
 
-def make_shot_setup(rig: Dict, scene_lights: List[Dict], shot: str = "", mode: str = SHOT) -> Dict:
+def make_shot_setup(rig: Dict, scene_lights: List[Dict], shot: str = "", mode: str = SHOT,
+                    render_overrides: Optional[Dict] = None, quality: str = "final") -> Dict:
     """From the shot's lights: the values of every override + the lights that belong to no rig."""
     in_rig = {l["id"] for l in rig.get("lights", [])}
     ovr, own = {}, []
@@ -372,7 +377,8 @@ def make_shot_setup(rig: Dict, scene_lights: List[Dict], shot: str = "", mode: s
         elif sl.get("id") and not sl.get("rig") and not sl.get("duplicate"):
             own.append(strip_light(sl))
     return {"schema": SHOT_SCHEMA, "rig": rig.get("name", ""), "based_on": rig.get("version", 0),
-            "mode": mode if mode in (KEY, SHOT) else SHOT,
+            "mode": mode if mode in (KEY, SHOT) else SHOT, "quality": quality,
+            "render_overrides": dict(render_overrides or {}),
             "shot": shot, "saved": _now(), "user": _user(), "overrides": ovr, "shot_lights": own}
 
 
@@ -401,6 +407,7 @@ def load_shot_setup(path: str) -> Optional[Dict]:
         return None
     data.setdefault("overrides", {})
     data.setdefault("shot_lights", [])
+    data.setdefault("render_overrides", {})
     return data
 
 
