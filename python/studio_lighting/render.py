@@ -2,7 +2,8 @@
 Light Rig — render: resolution, renderer settings and passes, in three levels.
 
     Project (the show's standard)   <project>/.lightrig/project.json
-        resolution [w, h, pixel aspect], the standard passes (every shot has them, same names — comp's templates
+        plate [w, h, pixel aspect] (how the footage arrives, e.g. UHD) and the Final render scale (e.g. 50% →
+        1920×1080: nobody renders the plate size), the standard passes (every shot has them, same names — comp's templates
         work everywhere), the Preview profile (what Preview changes from Final).
     Sequence (the look, in the rig)  rig["render"]
         renderer settings (V-Ray…), the look's own passes (Light Selects, tied to the rig's lights by id).
@@ -18,6 +19,8 @@ A scene's render, as read from a DCC (and as each key is compared / synced):
                  "props": {"lights": {"light_ids": ["a1b2c3d4e5f6"]}, ...}}]}
 
 Keys: "res" → [w, h, aspect] · "r:<prop>" → a renderer setting · "pass:<name>" → {"class", "enabled", "props"}.
+Resolution: Final = plate × final_pct. A shot can keep its own (undistort, overscan by hand) as a render
+override; a camera with an active Overscan Modifier owns it (res_owner) — then Light Rig never writes it.
 Preview / Final: Final is project + rig; Preview is Final with the Preview profile on top (resolution %, settings,
 passes turned off) — kept as differences, so it follows the Final when that changes.
 
@@ -62,10 +65,33 @@ def load_project(project_dir: Optional[str]) -> Dict:
             d = json.load(f)
         if d.get("schema") == PROJECT_SCHEMA:
             d.setdefault("passes", []); d.setdefault("preview", {})
+            if not d.get("plate") and d.get("resolution"):        # 0.5 draft: resolution was the render size
+                d["plate"], d["final_pct"] = list(d["resolution"]), 100
+            d.pop("resolution", None)
+            d.setdefault("plate", None); d.setdefault("final_pct", 100)
             return d
     except (OSError, ValueError, TypeError):
         pass
-    return {"schema": PROJECT_SCHEMA, "resolution": None, "passes": [], "preview": {}}
+    return {"schema": PROJECT_SCHEMA, "plate": None, "final_pct": 100, "passes": [], "preview": {}}
+
+
+def scaled(res, pct):
+    """[w, h, aspect] at pct % (even sizes)."""
+    if not res:
+        return None
+    w, h, a = (list(res) + [1.0])[:3]
+    return [_even(w * pct / 100.0), _even(h * pct / 100.0), a]
+
+
+def final_res(project: Optional[Dict]):
+    """The project's Final render size: plate × final_pct."""
+    project = project or {}
+    return scaled(project.get("plate"), project.get("final_pct") or 100) if project.get("plate") else None
+
+
+def pct_of(res, plate) -> int:
+    """res as a % of plate (width)."""
+    return int(round(100.0 * res[0] / plate[0])) if res and plate and plate[0] else 100
 
 
 def save_project(project_dir: str, data: Dict) -> str:
@@ -99,11 +125,14 @@ def is_light_pass(p: Dict) -> bool:
     return "lightselect" in str(p.get("class", "")).lower() or "lights" in (p.get("props") or {})
 
 
-def project_from_scene(scene_render: Dict, old: Optional[Dict] = None) -> Dict:
-    """The project standard from a scene: its resolution and its passes, except the ones tied to lights
-    (Light Selects belong to each sequence's rig). Keeps the old Preview profile."""
+def project_from_scene(scene_render: Dict, old: Optional[Dict] = None, plate=None, final_pct=None) -> Dict:
+    """The project standard from a scene: plate + Final scale (default: the scene's resolution as the plate at
+    100%) and its passes, except the ones tied to lights (Light Selects belong to each sequence's rig).
+    Keeps the old Preview profile."""
     d = dict(old or {"schema": PROJECT_SCHEMA, "preview": {}})
-    d["resolution"] = list(scene_render.get("resolution") or []) or None
+    d.pop("resolution", None)
+    d["plate"] = list(plate or scene_render.get("resolution") or []) or None
+    d["final_pct"] = int(final_pct or 100)
     d["passes"] = [p for p in scene_render.get("passes", []) if not is_light_pass(p)]
     return d
 
@@ -135,13 +164,13 @@ def _even(x):
     return max(2, x - (x % 2))
 
 
-def expected(project: Optional[Dict], rig_render: Optional[Dict], quality: str = FINAL) -> Dict:
+def expected(project: Optional[Dict], rig_render: Optional[Dict], quality: str = FINAL, res_owner=None) -> Dict:
     """The keys a shot should have: project standard + the rig's look (the rig wins on a pass of the same name),
-    with the Preview profile on top in Preview."""
+    with the Preview profile on top in Preview. res_owner (an Overscan Modifier camera): no resolution key."""
     project = project or {}
     out = {}
-    if project.get("resolution"):
-        out[RES] = list(project["resolution"])
+    if final_res(project) and not res_owner:
+        out[RES] = final_res(project)
     for k, v in ((rig_render or {}).get("renderer") or {}).items():
         out[RP + k] = v
     for p in project.get("passes", []) + ((rig_render or {}).get("passes") or []):
@@ -250,13 +279,16 @@ def summary(rows: List[Dict]) -> Dict[str, int]:
 
 # ── render check ─────────────────────────────────────────────────────────────
 def check(project: Dict, scene: Dict, quality: str, rows: List[Dict], pinned=None, latest=None, mode="shot") -> List[str]:
-    """What to fix before sending the shot to render ([] = ready)."""
+    """What to fix before sending the shot to render ([] = ready). The resolution is checked only when Light Rig
+    owns it (no Overscan Modifier, not kept as this shot's own)."""
     issues = []
     if quality == PREVIEW:
         issues.append("The scene is in Preview — switch to Final.")
-    if project.get("resolution") and scene.get(RES) and not R.same(list(project["resolution"])[:3], list(scene[RES])[:3]):
-        w, h = project["resolution"][:2]
-        issues.append(f"Resolution {scene[RES][0]}×{scene[RES][1]} is not the project's {w}×{h}.")
+    res = [r for r in rows if r["key"] == RES and r["status"] == CHANGED]
+    if res and scene.get(RES):
+        w, h = res[0]["want"][:2]
+        issues.append(f"Resolution {scene[RES][0]}×{scene[RES][1]} is not the project's {w}×{h} "
+                      f"(Sync, or Keep it as this shot's own).")
     std = [p["name"] for p in project.get("passes", [])]
     have = {k[len(PP):] for k, v in scene.items() if k.startswith(PP) and v.get("enabled", True)}
     missing = [n for n in std if n not in have]
